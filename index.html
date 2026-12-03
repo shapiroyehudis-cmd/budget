@@ -110,9 +110,10 @@ section.view{display:grid;gap:16px}
 .row-item:last-child{border-bottom:0}
 .row-item.click{cursor:pointer;margin:0 -8px;padding-inline:8px;border-radius:12px}
 .row-item.click:hover{background:var(--surface-2)}
-.row-item .t{font-weight:800}
+.row-item .t{font-weight:800;grid-column:1}
 .row-item .d{font-size:.8rem;color:var(--muted);grid-column:1}
-.row-item .a{font-variant-numeric:tabular-nums;font-weight:800;text-align:right;grid-row:1/3;align-self:center;font-size:1.02rem}
+.row-item .a{font-variant-numeric:tabular-nums;font-weight:800;text-align:right;grid-column:2;grid-row:1/3;align-self:center;font-size:1.02rem}
+.goal-row .a{grid-row:1}
 .row-item .a.in{color:var(--ok)} .row-item .a.xfer{color:var(--muted)}
 .row-item .a .sub{display:block;font-size:.74rem;font-weight:700}
 .bar{height:10px;background:var(--surface-2);border-radius:999px;overflow:hidden;margin-top:6px;grid-column:1/-1}
@@ -259,6 +260,7 @@ nav.tabs .row.three{grid-template-columns:repeat(3,1fr)}
   <header class="top"><div class="row">
     <h1 id="greeting">Hi <span>Hudi</span></h1>
     <button class="btn sm" id="btnPaid" type="button">💖 Got paid</button>
+    <button class="btn sm" id="btnExtra" type="button" aria-label="Extra money (gift, side job, refund)">➕ Extra</button>
     <button class="gear" id="btnSettings" type="button" aria-label="Settings" title="Settings">⚙️</button>
   </div></header>
 
@@ -374,6 +376,30 @@ const setting = k => state.data.settingsMap[k] ?? '';
 const perCheck = j => j.per_paycheck!=null && j.per_paycheck!=='' ? num(j.per_paycheck) : r2(num(j.monthly)/2);
 const dueDateIn = (j, m) => j.day_of_month ? m+'-'+String(Math.min(j.day_of_month, daysIn(m))).padStart(2,'0') : null;
 
+/* Savings goals: stored as one JSON setting, keyed by jar id (or "a<id>" for a savings account) → {target, date} */
+const goalsMap = () => { try { const g=JSON.parse(setting('goals')||'{}'); return g&&typeof g==='object'?g:{}; } catch(_){ return {}; } };
+const PAY_DAYS = 14; // paid every other week
+const goalKey = j => j.goalKey ?? j.id;
+/* Savings accounts as goal-able items: per-paycheck = the paycheck transfers that go into them */
+const savingsAccts = () => state.calc.accounts.filter(a=>a.kind==='savings').map(a=>({...a, goalKey:'a'+a.id,
+  perCheck:r2(state.calc.transfersPlan.filter(t=>t.to_account===a.name).reduce((s,t)=>s+num(t.amount),0))}));
+function goalFor(j){
+  const g=goalsMap()[goalKey(j)]; if (!g || !(num(g.target)>0)) return null;
+  const target=r2(num(g.target)), have=Math.max(j.balance,0), left=r2(Math.max(target-j.balance,0));
+  const pct=Math.min(100, Math.round(have/target*100)), done=left<0.005;
+  let checks=null, need=null, onTrack=null, eta=null;
+  if (g.date){ const [y,m,d]=g.date.split('-').map(Number); const days=Math.round((new Date(y,m-1,d)-new Date(new Date().toDateString()))/86400000);
+    checks=Math.max(0, Math.floor(days/PAY_DAYS)); need=done?0:(checks>0?r2(left/checks):left); onTrack=done||(checks>0&&j.perCheck>=need-0.005); }
+  if (!done && j.perCheck>0){ const n=Math.ceil(left/j.perCheck); const dt=new Date(); dt.setDate(dt.getDate()+n*PAY_DAYS); eta=iso(dt); }
+  return {target, date:g.date||'', left, pct, done, checks, need, onTrack, eta};
+}
+function goalLine(g, j){
+  if (g.done) return 'Goal reached 🎉';
+  if (g.date){ if (g.checks===0) return `${fmt(g.left)} to go · goal date is here`;
+    return g.onTrack ? `On track for ${shortDay(g.date)} · ${fmt(g.left)} to go` : `Needs ${fmt(g.need)} per paycheck to hit ${shortDay(g.date)} (now ${fmt(j.perCheck)})`; }
+  return g.eta ? `${fmt(g.left)} to go · about ${shortDay(g.eta)} at ${fmt(j.perCheck)} per paycheck` : `${fmt(g.left)} to go`;
+}
+
 function recompute(){
   const d=state.data; const c={}; const today=todayISO(); const cur=monthOf(today); const m=state.month;
   const ins={}, outs={};
@@ -409,6 +435,13 @@ function recompute(){
   const sinceDate=setting('autopay_since')||'0000-00-00';
   c.billsDue = c.bills.filter(b=>!b.paid && (!b.due || (b.due<=soonISO && b.due>=sinceDate))).map(b=>({...b, overdue: b.due && b.due<today, dueLabel: b.due ? (b.due===today?'due today': b.due<today?'was due '+shortDay(b.due):'due '+shortDay(b.due)) : 'this month'}));
   c.spentCur = r2(curTx.filter(t=>t.kind==='spend').reduce((s,t)=>s+num(t.amount),0) - curTx.filter(t=>t.kind==='refund').reduce((s,t)=>s+num(t.amount),0));
+  /* Split this month's spending: everyday jars vs bills & subscriptions, so rent doesn't look like overspending */
+  const grpOf=Object.fromEntries(d.jars.map(j=>[j.name,j.grp]));
+  const netSpend=list=>r2(list.filter(t=>t.kind==='spend').reduce((s,t)=>s+num(t.amount),0) - list.filter(t=>t.kind==='refund').reduce((s,t)=>s+num(t.amount),0));
+  c.spentJarsCur = netSpend(curTx.filter(t=>(grpOf[t.jar]||'Spending')==='Spending'));
+  c.billsPaidCur = netSpend(curTx.filter(t=>grpOf[t.jar] && grpOf[t.jar]!=='Spending'));
+  /* Credit cards: what's owed, and whether it's covered by money already in your jars (cards that count toward "money you have") */
+  c.cards = c.accounts.filter(a=>a.kind==='credit' && a.balance>0.005).map(a=>({...a, covered:!!a.in_pot}));
   const mt=d.transactions.filter(t=>monthOf(t.date)===m);
   c.spentM = r2(mt.filter(t=>t.kind==='spend').reduce((s,t)=>s+num(t.amount),0) - mt.filter(t=>t.kind==='refund').reduce((s,t)=>s+num(t.amount),0));
   c.incomeM = r2(mt.filter(t=>t.kind==='income').reduce((s,t)=>s+num(t.amount),0));
@@ -454,16 +487,31 @@ function jarTile(j){
 function billRows(list, withLog){
   return `<div class="rows">${list.map(b=>`<div class="row-item bill-row"><div class="t">${esc(b.name)}</div><div class="d" ${b.overdue?'style="color:var(--warn)"':''}>${esc(b.dueLabel)}${b.autopay&&b.due?' · autopilot':''}${b.balance<num(b.monthly)-0.005?' · jar has '+fmt(b.balance):''}</div><div class="a">${withLog?`<button class="btn sm ${b.overdue?'primary':''}" data-act="pay" data-id="${b.id}">Log ${fmt(b.monthly)}</button>`:fmt(b.monthly)}</div></div>`).join('')}</div>`;
 }
+/* Plain-words status: does every dollar you have sit in a jar? */
+function jobStatus(){ const u=state.calc.unassigned;
+  if (Math.abs(u)<0.005) return {ok:true, text:'✓ Every dollar has a job'};
+  if (u>0) return {ok:false, text:`${fmt(u)} still needs a job`, act:'assign'};
+  return {ok:false, text:`Jars have ${fmt(-u)} more than you have`, act:'balance-help'}; }
+function jobLine(){ const s=jobStatus(); if (s.ok) return '';
+  return `<button class="btn sm" data-act="${s.act}" type="button" style="margin-top:8px;${s.act==='balance-help'?'color:var(--warn)':''}">${esc(s.text)} →</button>`; }
+/* Credit cards: owed amounts, already covered by your jars when the card counts as money you have */
+function cardsCard(){ const cards=state.calc.cards; if (!cards.length) return '';
+  return `<div class="card"><div class="card-head"><h2>Cards to pay</h2><span class="num">${fmt(cards.reduce((s,a)=>s+a.balance,0))}</span></div><div class="rows">${cards.map(a=>`<div class="row-item"><div class="t">${esc(a.name)}</div>
+    <div class="d" ${a.covered?'':'style="color:var(--warn)"'}>${a.covered?'✓ Money is set aside in your jars':'Not covered by your jars'}</div>
+    <div class="a"><button class="btn sm ${a.covered?'primary':''}" data-act="pay-card" data-id="${a.id}" type="button">Pay ${fmt(a.balance)}</button></div></div>`).join('')}</div></div>`; }
 function renderHome(){
   const c=state.calc; const v=$('#view-home');
   v.innerHTML = `
   <div class="hero" style="padding:16px 18px 14px">
     <div class="eyebrow">Spending jars</div>
     <div class="big num ${c.spendingTotal<0?'neg':''}" style="font-size:2.2rem">${fmt(c.spendingTotal)}</div>
-    <div class="line"><span>${fmt(c.spentCur)} spent in ${esc(monthLong(monthOf(todayISO())))} · ${fmt(c.setAside)} set aside for bills</span></div>
+    <div class="line"><span>${fmt(c.spentJarsCur)} spent from jars in ${esc(monthLong(monthOf(todayISO())))} · ${fmt(c.billsPaidCur)} bills paid</span></div>
+    <div class="line"><span>${fmt(c.setAside)} set aside for bills & subscriptions</span></div>
+    ${jobLine()}
   </div>
   <div><div class="eyebrow" style="margin:2px 2px 8px">Tap a jar to spend from it</div>
     <div class="jtiles">${c.byUsage.map(jarTile).join('')}</div></div>
+  ${cardsCard()}
   ${c.billsDue.length?`<div class="card"><div class="card-head"><h2>Bills</h2><span class="sub">${c.billsDue.filter(b=>b.due).length?'next 7 days':'this month'}</span></div>${billRows(c.billsDue,true)}</div>`:`<div class="card"><div class="card-head"><h2>Bills</h2></div><div class="empty">Nothing due in the next week. ${c.bills.filter(b=>b.paid).length} logged this month.</div></div>`}`;
 }
 function renderJars(){
@@ -472,6 +520,7 @@ function renderJars(){
   ${GROUPS.map(g=>{ const list=c.jars.filter(j=>j.grp===g); return `<div class="card"><div class="card-head"><h2>${esc(g)}</h2><span class="num">${fmt(list.reduce((s,j)=>s+j.balance,0))}</span></div>
     <div class="rows">${list.map(j=>`<div class="row-item click" data-act="jar" data-id="${j.id}"><div class="t">${esc(j.name)}</div><div class="d">${g==='Spending'?(j.perCheck?'+'+fmt(j.perCheck)+' per check':'no auto top-up'):fmt(j.monthly)+' a month'+(j.day_of_month?' · the '+ordinal(j.day_of_month):'')+(j.autopay&&j.day_of_month?' · autopilot':'')}</div><div class="a" style="${j.balance<0?'color:var(--warn)':''}">${fmt(j.balance)}</div></div>`).join('')||'<div class="empty">No jars here.</div>'}</div>
     </div>`; }).join('')}
+  ${goalsCard()}
   <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn primary" data-act="new-jar">+ New jar</button><button class="btn" data-act="moved">Move between jars</button></div>`;
 }
 function renderJar(){
@@ -486,9 +535,36 @@ function renderJar(){
   <div class="subhead"><button class="back" data-act="back">‹ Back</button></div>
   <div class="hero" style="background:linear-gradient(135deg,var(--${j.color.replace('t-','p-')}),var(--surface-2))"><div class="eyebrow">${esc(j.grp)}</div><h1 style="font-size:1.3rem">${esc(j.name)}</h1><div class="big num ${j.balance<0?'neg':''}">${fmt(j.balance)}</div>
     <div class="line"><span>${j.grp==='Spending'?(j.perCheck?'+'+fmt(j.perCheck)+' each paycheck':'No automatic top-up'):fmt(j.monthly)+' a month'+(j.day_of_month?' · due the '+ordinal(j.day_of_month):'')+(j.autopay&&j.day_of_month?' · on autopilot':'')}</span></div></div>
-  <div class="statrow"><button class="btn primary" data-act="quick" data-jar="${esc(j.name)}">Spend</button><button class="btn" data-act="adjust" data-jar="${esc(j.name)}">Add / take out</button><button class="btn" data-act="edit-jar" data-id="${j.id}">Edit jar</button></div>
+  <div class="statrow"><button class="btn primary" data-act="quick" data-jar="${esc(j.name)}">Spend</button><button class="btn" data-act="adjust" data-jar="${esc(j.name)}">Add / take out</button><button class="btn" data-act="edit-jar" data-id="${j.id}">Edit jar</button><button class="btn" data-act="goal" data-id="${j.id}">${goalFor(j)?'Edit goal':'Set goal'}</button></div>
   <div class="tiles"><div class="tile t-pink"><div class="sub">This month</div><div class="v num">${fmt(j.spentCur)}</div></div><div class="tile t-mint"><div class="sub">Per paycheck</div><div class="v num">${fmt(j.perCheck)}</div></div></div>
+  ${(()=>{ const g=goalFor(j); return g?`<div class="card"><div class="card-head"><h2>Goal</h2></div><div class="rows">${goalRow(j,g).replace('click goal-row" data-act="jar"','goal-row" data-act="goal"')}</div></div>`:''; })()}
   <div class="card"><div class="card-head"><h2>History</h2></div>${html||'<div class="empty">Nothing yet.</div>'}</div>`;
+}
+function goalRow(j, g, act='jar'){
+  return `<div class="row-item click goal-row" data-act="${act}" data-id="${j.id}"><div class="t">${esc(j.name)}</div><div class="a num">${fmt(Math.max(j.balance,0))} <span class="muted small">of ${fmt(g.target)}</span></div>
+    <div class="bar" role="progressbar" aria-label="${esc(j.name)} goal" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${g.pct}"><i class="${g.done?'soft':''}" style="width:${g.pct}%"></i></div>
+    <div class="d" style="grid-column:1/-1;${g.date&&!g.onTrack?'color:var(--warn)':''}">${esc(goalLine(g,j))}</div></div>`;
+}
+function goalsCard(){
+  const accts=savingsAccts();
+  const acctRows=accts.map(a=>{ const g=goalFor(a); return g ? goalRow(a,g,'acct-goal') :
+    `<div class="row-item click" data-act="acct-goal" data-id="${a.id}"><div class="t">${esc(a.name)}</div><div class="d">${a.perCheck?'+'+fmt(a.perCheck)+' per paycheck · ':''}tap to set a goal</div><div class="a">${fmt(a.balance)}</div></div>`; }).join('');
+  const jarGoals=state.calc.jars.map(j=>[j,goalFor(j)]).filter(([,g])=>g);
+  return `<div class="card"><div class="card-head"><h2>Savings & goals</h2>${accts.length?`<span class="num">${fmt(accts.reduce((s,a)=>s+a.balance,0))}</span>`:''}</div>
+    <div class="group-title">Savings accounts <button class="btn sm" data-act="new-savings" style="margin-left:auto">+ Add account</button></div>
+    ${accts.length?`<div class="rows">${acctRows}</div>`:'<div class="empty">No savings accounts yet.</div>'}
+    <div class="group-title">Jar goals</div>${jarGoals.length?`<div class="rows">${jarGoals.map(([j,g])=>goalRow(j,g)).join('')}</div>`:'<div class="empty">Open a jar like Travel and tap <b>Set goal</b>.</div>'}</div>`;
+}
+function goalForm(j){
+  const key=goalKey(j); const cur=goalsMap()[key]||{};
+  const html=`${F.amount('target','Goal amount',cur.target||'')}${F.date('date','By (optional)',cur.date||'').replace(' required','')}
+    <div class="sub">${esc(j.name)} has ${fmt(j.balance)} and gets ${j.perCheck?fmt(j.perCheck)+' each paycheck':'nothing automatically each paycheck'}. Add a date to see if you're on track.</div>`;
+  openModal(`${j.name} goal`, html, async fd=>{
+    const target=r2(num(fd.get('target'))); if (target<=0) throw new Error('Enter a goal amount.');
+    const next={...goalsMap(), [key]:{target, date:fd.get('date')||''}};
+    dbErr(await sb.from('pb_settings').upsert([{key:'goals', value:JSON.stringify(next)}])); await afterSave('Goal saved');
+  }, { onDelete: cur.target ? async()=>{ const next={...goalsMap()}; delete next[key];
+    dbErr(await sb.from('pb_settings').upsert([{key:'goals', value:JSON.stringify(next)}])); await afterSave('Goal removed'); } : null });
 }
 function activityItems(){
   const d=state.data; const m=state.month;
@@ -519,13 +595,13 @@ function renderHistory(){
 }
 function renderSettings(){
   const v=$('#view-settings'); const c=state.calc;
-  const sect=(title,kind,label)=>{ const list=c.accounts.filter(a=>a.kind===kind); if(!list.length) return ''; return `<div class="group-title">${title} <span class="muted small">· ${fmt(list.reduce((s,a)=>s+a.balance,0))}</span></div><div class="rows">${list.map(a=>`<div class="row-item click" data-act="account" data-id="${a.id}"><div class="t">${esc(a.name)}</div><div class="d">${a.in_pot?'In the pot':'Not in the pot'}${num(a.reserve)?' · keep '+fmt(a.reserve):''}</div><div class="a" ${kind==='credit'&&a.balance>0?'style="color:var(--warn)"':''}>${fmt(a.balance)}${label?`<span class="sub">${label}</span>`:''}</div></div>`).join('')}</div>`; };
+  const sect=(title,kind,label)=>{ const list=c.accounts.filter(a=>a.kind===kind); if(!list.length) return ''; return `<div class="group-title">${title} <span class="muted small">· ${fmt(list.reduce((s,a)=>s+a.balance,0))}</span></div><div class="rows">${list.map(a=>`<div class="row-item click" data-act="account" data-id="${a.id}"><div class="t">${esc(a.name)}</div><div class="d">${a.in_pot?'Counts as money you have':'Kept separate'}${num(a.reserve)?' · keep '+fmt(a.reserve):''}</div><div class="a" ${kind==='credit'&&a.balance>0?'style="color:var(--warn)"':''}>${fmt(a.balance)}${label?`<span class="sub">${label}</span>`:''}</div></div>`).join('')}</div>`; };
   const grp=g=>{ const list=c.jars.filter(j=>j.grp===g); return `<div class="group-title"><span class="dot" style="background:${GRP_COLOR[g]}"></span>${g} <span class="muted small">· ${fmt(list.reduce((s,j)=>s+j.perCheck,0))} per check</span></div>
     <div class="rows">${list.map(j=>`<div class="row-item click" data-act="edit-jar" data-id="${j.id}"><div class="t">${esc(j.name)}</div><div class="d">${fmt(j.monthly)} a month</div><div class="a">${fmt(j.perCheck)}</div></div>`).join('')}</div>`; };
   v.innerHTML=`
   <div class="subhead"><button class="back" data-act="back">‹ Back</button><h1 style="font-size:1.2rem">Settings</h1></div>
   <div class="card"><div class="card-head"><h2>Accounts</h2><div class="actions"><button class="btn sm" data-act="transfer">Transfer / pay card</button><button class="btn sm" data-act="new-account">+ Add</button></div></div>
-    <div class="card tint" style="background:var(--p-butter);padding:12px 14px;margin-bottom:6px"><div class="eyebrow">Money in the pot</div><div class="num" style="font-family:var(--display);font-size:1.3rem">${fmt(c.pot)}</div><div class="sub">Pot − jars = ${fmt(c.unassigned)}${Math.abs(c.unassigned)<0.005?' · every dollar is in a jar':c.unassigned>0?' not in a jar yet':' more in jars than you have'}</div></div>
+    <div class="card tint" style="background:var(--p-butter);padding:12px 14px;margin-bottom:6px"><div class="eyebrow">Money you have</div><div class="num" style="font-family:var(--display);font-size:1.3rem">${fmt(c.pot)}</div><div class="sub" ${jobStatus().ok?'':'style="color:var(--warn)"'}>${esc(jobStatus().text)}</div><div class="sub">Your checking and cash, minus what you owe on cards that count. Your jars should add up to this.</div></div>
     ${sect('Checking & cash','cash')}${sect('Savings','savings')}${sect('Credit cards','credit','owed')}</div>
   <div class="card"><div class="card-head"><h2>Each paycheck</h2><div class="actions"><button class="btn sm" data-act="pay-settings">Edit</button></div></div>
     <div class="sub" style="margin-bottom:8px">${fmt(c.paycheck)} lands in ${esc(setting('paycheck_account'))} · ${fmt(c.perCheckJars)} into jars · ${fmt(c.perCheckTransfers)} transfers · ${c.leftover>=0?fmt(c.leftover)+' left over → '+esc(setting('leftover_jar')):'<span style="color:var(--warn)">plan is '+fmt(-c.leftover)+' over</span>'}</div>
@@ -580,6 +656,7 @@ function spendForm(t, jar){
     ${F.amount('amount','')}
     ${F.chips('jar','Jar',jarChipOpts(),t.jar)}
     ${F.chips('account','Paid with',accountNames(['cash','credit']).map(n=>[n,n,'']),t.account)}
+    <div class="sub" id="cardHint" hidden></div>
     <details class="more" ${(!isNew||t.note||kind==='refund')?'open':''}><summary>Note, date or refund</summary><div class="inner">
       ${F.text('note','What was it?',t.note,'placeholder="e.g. Publix"')}${F.date('date','Date',t.date)}
       ${F.check('refund','This is a refund (money back into the jar)',kind==='refund')}
@@ -600,13 +677,18 @@ function spendForm(t, jar){
       await afterSave('Updated');
     }
   }, { saveLabel:isNew?'Log it':'Save', onDelete: isNew?null: async()=>{ dbErr(await sb.from('pb_transactions').delete().eq('id',t.id)); await afterSave('Deleted'); },
-    after: form=>{ wireChips(form); const jarIn=form.querySelector('input[name=jar]'); jarIn.addEventListener('change',()=>{ const jr=c.jars.find(x=>x.name===jarIn.value); const acc=(jr&&jr.lastAccount)||c.lastAccount; const g=form.querySelector('[data-chips=account]'); g.querySelectorAll('.chip').forEach(x=>x.setAttribute('aria-pressed',x.dataset.v===acc)); form.querySelector('input[name=account]').value=acc; }); } });
+    after: form=>{ wireChips(form); const jarIn=form.querySelector('input[name=jar]'), accIn=form.querySelector('input[name=account]');
+      const hint=()=>{ const a=c.accounts.find(x=>x.name===accIn.value), el=form.querySelector('#cardHint'); if (!a||a.kind!=='credit'){ el.hidden=true; return; } el.hidden=false;
+        el.textContent = a.in_pot ? `💳 On ${a.name}: it comes out of ${jarIn.value||'the jar'} now, and that money stays set aside in your checking until you pay the card (Home → Cards to pay).` : `💳 ${a.name} isn't counted in your money, so this won't be set aside for the card.`; };
+      jarIn.addEventListener('change',()=>{ const jr=c.jars.find(x=>x.name===jarIn.value); const acc=(jr&&jr.lastAccount)||c.lastAccount; const g=form.querySelector('[data-chips=account]'); g.querySelectorAll('.chip').forEach(x=>x.setAttribute('aria-pressed',x.dataset.v===acc)); accIn.value=acc; hint(); });
+      accIn.addEventListener('change',hint); hint(); } });
 }
 
 /* Paycheck: one-tap confirmation, with a full editor behind "Change something" */
 function paidConfirm(){
   const c=state.calc; const lj=setting('leftover_jar')||'Whatever Fund';
   if (!(c.paycheck>0)) { paidForm(); return; }
+  if (paychecksThisMonth()>=2) { bonusConfirm(); return; }
   const html=`<div class="hero" style="padding:16px"><div class="eyebrow">Got paid?</div><div class="big num">${fmt(c.paycheck)}</div><div class="line"><span>today · into ${esc(setting('paycheck_account')||'Chase Checking')}</span></div></div>
     <div class="rows">
       <div class="row-item"><div class="t">${fmt(c.perCheckJars)} into ${c.jars.filter(j=>j.perCheck>0).length} jars</div><div class="d">Rent ${fmt(c.jars.find(j=>j.name==='Rent')?.perCheck||0)}, groceries ${fmt(c.jars.find(j=>j.name==='Groceries')?.perCheck||0)}, bills, subs, the usual</div></div>
@@ -617,18 +699,81 @@ function paidConfirm(){
   openModal('', html, async()=>{ await logPaycheck({amount:c.paycheck, date:todayISO(), account:setting('paycheck_account')||'Chase Checking', note:'Paycheck', splits:c.jars.map(j=>({jar:j.name, amount:j.perCheck})), xfers:c.transfersPlan.map(t=>({to:t.to_account, amount:num(t.amount), name:t.name}))}); },
     { saveLabel:'Looks right 💖', cancelLabel:'Not yet', noFocus:true, after:(form,close)=>{ form.querySelector('[data-go=change]').onclick=()=>{ close(); paidForm(); }; } });
 }
+/* Bonus paycheck: the 3rd paycheck in a calendar month (paid every other week). Next month's two
+   paychecks already cover most monthly bills, so only bills that would come up short get money now. */
+const paychecksThisMonth = () => state.data.transactions.filter(t=>t.kind==='income' && t.note==='Paycheck' && monthOf(t.date)===monthOf(todayISO())).length;
+function bonusBillPlan(){
+  const c=state.calc, today=todayISO(), t0=new Date(new Date().toDateString());
+  return c.jars.filter(j=>j.grp!=='Spending' && j.perCheck>0).map(j=>{
+    if (!j.day_of_month || !(num(j.monthly)>0)) return {j, amount:j.perCheck, why:'no due day set'};
+    let m=monthOf(today), due=dueDateIn(j,m); if (due<=today){ m=shiftMonth(m,1); due=dueDateIn(j,m); }
+    const [y,mo,d]=due.split('-').map(Number); const checks=Math.max(0, Math.floor(Math.round((new Date(y,mo-1,d)-t0)/86400000)/PAY_DAYS));
+    const willHave=j.balance + j.perCheck*checks;
+    return willHave>=num(j.monthly)-0.005 ? {j, amount:0, due, checks} : {j, amount:j.perCheck, due, checks, why:`due ${shortDay(due)} · ${checks===0?'no paycheck':'only '+checks+' paycheck'+(checks===1?'':'s')} before then`};
+  });
+}
+function bonusConfirm(){
+  const c=state.calc; const acct=setting('paycheck_account')||'Chase Checking';
+  const spend=c.jars.filter(j=>j.grp==='Spending' && j.perCheck>0);
+  const bills=bonusBillPlan(); const need=bills.filter(b=>b.amount>0), skip=bills.filter(b=>b.amount===0);
+  const spendTotal=r2(spend.reduce((s,j)=>s+j.perCheck,0));
+  const destOpts=[['', 'Leave it unassigned (to pay a card or save)'], ...c.jars.map(j=>[j.name, j.name])];
+  const html=`<div class="hero" style="padding:16px"><div class="eyebrow">Bonus paycheck 🎉</div><div class="big num">${fmt(c.paycheck)}</div>
+      <div class="line"><span>Your 3rd paycheck in ${esc(monthLong(monthOf(todayISO())))}. Next month's two paychecks already cover your monthly bills.</span></div></div>
+    <div class="rows">
+      <div class="row-item"><div class="t">Spending jars</div><div class="d">Groceries and the rest, as usual</div><div class="a">${fmt(spendTotal)}</div></div>
+      ${need.map(b=>`<div class="row-item"><div class="t">${esc(b.j.name)}</div><div class="d">${esc(b.why)}</div><div class="a">${fmt(b.amount)}</div></div>`).join('')}
+      ${skip.length?`<div class="row-item"><div class="t muted">Skipping</div><div class="d">${esc(skip.map(b=>b.j.name).join(', '))}: already covered</div><div class="a muted">$0.00</div></div>`:''}
+      ${c.transfersPlan.map(t=>`<div class="row-item"><label class="check" style="grid-column:1"><input type="checkbox" name="xfer_${t.id}"> <span>${esc(t.name)} → ${esc(t.to_account)}</span></label><div class="a">${fmt(t.amount)}</div></div>`).join('')}
+    </div>
+    <div class="card tint" style="background:var(--p-mint);padding:12px 14px"><div class="eyebrow">Extra to use</div><div class="num" id="bonusLeft" style="font-family:var(--display);font-size:1.3rem">—</div></div>
+    ${F.sel('dest','Where should the extra go?',destOpts,'')}
+    <div class="sub">Paying off a card or moving money to savings? Leave it unassigned, then use Pay on the card or Settings → Transfer.</div>
+    <button type="button" class="btn" data-go="change" style="justify-self:start">Split it myself</button>`;
+  const base=r2(spendTotal + need.reduce((s,b)=>s+b.amount,0));
+  openModal('', html, async fd=>{
+    const xfers=c.transfersPlan.filter(t=>fd.get('xfer_'+t.id)).map(t=>({to:t.to_account, amount:num(t.amount), name:t.name}));
+    await logPaycheck({amount:c.paycheck, date:todayISO(), account:acct, note:'Paycheck', leftoverJar:fd.get('dest')||null,
+      splits:[...spend.map(j=>({jar:j.name, amount:j.perCheck})), ...need.map(b=>({jar:b.j.name, amount:b.amount}))], xfers});
+  }, { saveLabel:'Split it 💖', cancelLabel:'Not yet', noFocus:true, after:(form,close)=>{
+    form.querySelector('[data-go=change]').onclick=()=>{ close(); paidForm(); };
+    const upd=()=>{ const fd=new FormData(form); let x=0; c.transfersPlan.forEach(t=>{ if (fd.get('xfer_'+t.id)) x+=num(t.amount); }); const left=r2(c.paycheck-base-x); const el=form.querySelector('#bonusLeft'); el.textContent=fmt(left); el.style.color=left<0?'var(--warn)':''; };
+    form.addEventListener('input',upd); form.addEventListener('change',upd); upd(); } });
+}
+/* Extra income (gift, side job, refund…): nothing splits automatically, you choose where it goes */
+function extraForm(){
+  const c=state.calc; const acct=setting('paycheck_account')||'Chase Checking';
+  const savings=c.accounts.filter(a=>a.kind==='savings');
+  const destOpts=[['', 'Leave it unassigned'], ...c.jars.map(j=>[j.name, j.name])];
+  const html=`${F.amount('amount','How much?')}
+    <div class="grid2">${F.sel('account','Landed in',accountNames(['cash']),acct)}${F.date('date','Date',todayISO())}</div>
+    ${F.text('note','Where is it from?','','placeholder="e.g. Gift from Dad"')}
+    <div class="group-title">Put some in jars (optional)</div>
+    <div class="rows">${c.jars.map(j=>`<div class="row-item"><div class="t">${esc(j.name)}</div><div class="d">has ${fmt(j.balance)}</div><div class="a"><input name="jar_${j.id}" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0" style="width:96px;border:2px solid var(--line);border-radius:12px;padding:6px 8px;background:var(--bg);text-align:right;font-weight:800"></div></div>`).join('')}</div>
+    ${savings.length?`<div class="group-title">Send some to savings (optional)</div><div class="grid2">${F.sel('sav_to','Account',[['',"Don't send any"],...savings.map(a=>[a.name,a.name])],'')}${F.num('sav_amt','Amount','','min="0"')}</div>`:''}
+    <div class="card tint" style="background:var(--p-mint);padding:12px 14px"><div class="eyebrow">Rest</div><div class="num" id="extraLeft" style="font-family:var(--display);font-size:1.3rem">—</div></div>
+    ${F.sel('dest','The rest goes to',destOpts,setting('leftover_jar')||'Whatever Fund')}`;
+  openModal('Extra money', html, async fd=>{
+    const amount=r2(num(fd.get('amount'))); if (amount<=0) throw new Error('Type how much came in.');
+    const savTo=fd.get('sav_to')||'', savAmt=r2(num(fd.get('sav_amt')));
+    await logPaycheck({amount, date:fd.get('date'), account:fd.get('account'), note:fd.get('note').trim()||'Extra income', leftoverJar:fd.get('dest')||null,
+      splits:c.jars.map(j=>({jar:j.name, amount:num(fd.get('jar_'+j.id))})), xfers: savTo&&savAmt>0 ? [{to:savTo, amount:savAmt, name:'To '+savTo}] : []});
+  }, { saveLabel:'Save', after: form=>{
+    const upd=()=>{ const fd=new FormData(form); let s=0; c.jars.forEach(j=>s+=num(fd.get('jar_'+j.id))); if (fd.get('sav_to')) s+=num(fd.get('sav_amt')); const left=r2(num(fd.get('amount'))-s); const el=form.querySelector('#extraLeft'); el.textContent=fmt(left); el.style.color=left<-0.004?'var(--warn)':''; };
+    form.addEventListener('input',upd); form.addEventListener('change',upd); upd(); } });
+}
 async function logPaycheck(p){
-  const lj=setting('leftover_jar')||'Whatever Fund';
+  const lj = p.leftoverJar===undefined ? (setting('leftover_jar')||'Whatever Fund') : p.leftoverJar; // null = leave unassigned
   const splits=p.splits.filter(s=>s.amount>0).map(s=>({...s, amount:r2(s.amount)}));
   const xfers=p.xfers.map(x=>({date:p.date, kind:'transfer', account:p.account, to_account:x.to, amount:r2(x.amount), note:x.name}));
   const left=r2(p.amount - splits.reduce((s,x)=>s+x.amount,0) - xfers.reduce((s,x)=>s+x.amount,0));
   if (left<-0.004) throw new Error(`The splits are ${fmt(-left)} more than the paycheck.`);
-  if (left>0.004){ const ex=splits.find(s=>s.jar===lj); if (ex) ex.amount=r2(ex.amount+left); else splits.push({jar:lj, amount:left}); }
+  if (left>0.004 && lj){ const ex=splits.find(s=>s.jar===lj); if (ex) ex.amount=r2(ex.amount+left); else splits.push({jar:lj, amount:left}); }
   const r=dbErr(await sb.from('pb_transactions').insert({date:p.date, kind:'income', account:p.account, amount:r2(p.amount), note:p.note}).select().single());
-  if (splits.length) dbErr(await sb.from('pb_jar_moves').insert(splits.map(s=>({date:p.date, jar:s.jar, amount:s.amount, note:'Paycheck', tx_id:r.data.id}))));
+  if (splits.length) dbErr(await sb.from('pb_jar_moves').insert(splits.map(s=>({date:p.date, jar:s.jar, amount:s.amount, note:p.note||'Paycheck', tx_id:r.data.id}))));
   let xIds=[]; if (xfers.length){ const x=dbErr(await sb.from('pb_transactions').insert(xfers).select()); xIds=(x.data||[]).map(t=>t.id); }
   const id=r.data.id;
-  await afterSave(`Paycheck split into ${splits.length} jars${xfers.length?' + '+xfers.length+' transfers':''}`, { action:'Undo', onAction: async()=>{ dbErr(await sb.from('pb_transactions').delete().eq('id',id)); if (xIds.length) dbErr(await sb.from('pb_transactions').delete().in('id',xIds)); await afterSave('Paycheck undone'); } });
+  await afterSave(`${p.note||'Paycheck'} split into ${splits.length} jar${splits.length===1?'':'s'}${xfers.length?' + '+xfers.length+' transfer'+(xfers.length===1?'':'s'):''}${left>0.004&&!lj?' · '+fmt(left)+' left unassigned':''}`, { action:'Undo', onAction: async()=>{ dbErr(await sb.from('pb_transactions').delete().eq('id',id)); if (xIds.length) dbErr(await sb.from('pb_transactions').delete().in('id',xIds)); await afterSave('Paycheck undone'); } });
 }
 function paidForm(){
   const c=state.calc; const amt=c.paycheck||'';
@@ -676,8 +821,8 @@ function adjustForm(x, jar){
   }, { onDelete: isNew?null: async()=>{ dbErr(await sb.from('pb_jar_moves').delete().eq('id',x.id)); await afterSave('Deleted'); },
     after: form=>{ form.querySelectorAll('[data-dir]').forEach(b=>b.onclick=()=>{ form.querySelectorAll('[data-dir]').forEach(y=>y.setAttribute('aria-pressed',y===b)); form.querySelector('[name=dir]').value=b.dataset.dir; }); } });
 }
-function transferForm(t){
-  const isNew=!t; t = t || {date:todayISO(), amount:'', account:'Chase Checking', to_account:accountNames(['credit'])[0]||'', note:''};
+function transferForm(t, pre){
+  const isNew=!t; t = t || {date:todayISO(), amount:'', account:'Chase Checking', to_account:accountNames(['credit'])[0]||'', note:'', ...pre};
   const html=`${F.amount('amount','Amount',t.amount)}<div class="grid2">${F.sel('account','From',accountNames(),t.account)}${F.sel('to_account','To',accountNames(),t.to_account)}</div><div class="grid2">${F.date('date','Date',t.date)}${F.text('note','Note (optional)',t.note)}</div><div class="sub">Paying a credit card is a transfer to that card. Jars don't change.</div>`;
   openModal(isNew?'Transfer / pay a card':'Edit transfer', html, async fd=>{
     const row={date:fd.get('date'), kind:'transfer', account:fd.get('account'), to_account:fd.get('to_account'), amount:r2(num(fd.get('amount'))), note:fd.get('note').trim()};
@@ -704,12 +849,12 @@ function jarForm(j){
     await afterSave(isNew?'Jar added':'Jar saved');
   }, { onDelete: isNew?null: async()=>{ dbErr(await sb.from('pb_jars').update({active:false}).eq('id',j.id)); state.jarId=null; await afterSave('Jar removed'); } });
 }
-function accountForm(a){
-  const isNew=!a; a = a || {name:'', kind:'cash', opening:0, reserve:0, in_pot:true, notes:'', sort:(state.data.accounts.length+1)*10};
+function accountForm(a, defaults){
+  const isNew=!a; a = a || {name:'', kind:'cash', opening:0, reserve:0, in_pot:true, notes:'', sort:(state.data.accounts.length+1)*10, ...defaults};
   const live = isNew?null: state.calc.accounts.find(x=>x.id===a.id);
   const html=`${F.text('name','Name',a.name,'required')}${F.sel('kind','Type',[['cash','Checking / cash'],['savings','Savings / investment'],['credit','Credit card']],a.kind)}
     <div class="grid2">${F.num('opening','Starting balance (cards: owed)',a.opening)}${F.num('reserve','Minimum to keep',a.reserve)}</div>
-    ${F.check('in_pot','Counts toward money in the pot',a.in_pot)}${F.text('notes','Notes',a.notes)}
+    ${F.check('in_pot','Counts as money you have (jars are filled from it)',a.in_pot)}${F.text('notes','Notes',a.notes)}
     ${live?`<div class="sub">Balance now ${fmt(live.balance)} (starting balance plus everything logged).</div>`:''}`;
   openModal(isNew?'New account':'Edit account', html, async fd=>{
     const row={name:fd.get('name').trim(), kind:fd.get('kind'), opening:r2(num(fd.get('opening'))), reserve:r2(num(fd.get('reserve'))), in_pot:!!fd.get('in_pot'), notes:fd.get('notes').trim()};
@@ -759,9 +904,12 @@ document.addEventListener('click', e => {
   const act=el.dataset.act, id=el.dataset.id;
   const acts={
     quick:()=>spendForm(null, el.dataset.jar), paid:()=>paidConfirm(), moved:()=>moveForm(), adjust:()=>adjustForm(null, el.dataset.jar),
-    pay:()=>payBill(+id), jar:()=>{ state.jarId=+id; render(); }, 'edit-jar':()=>jarForm(state.data.jars.find(j=>j.id===+id)), 'new-jar':()=>jarForm(),
+    pay:()=>payBill(+id), jar:()=>{ state.jarId=+id; render(); }, 'edit-jar':()=>jarForm(state.data.jars.find(j=>j.id===+id)), goal:()=>{ const j=state.calc.jars.find(x=>x.id===+id); if (j) goalForm(j); }, 'acct-goal':()=>{ const a=savingsAccts().find(x=>x.id===+id); if (a) goalForm(a); }, 'new-jar':()=>jarForm(),
     back:()=>{ if (state.jarId!=null){ state.jarId=null; render(); } else goTab(['home','jars','history'].includes(state.tab)?state.tab:'home'); },
     account:()=>accountForm(state.data.accounts.find(a=>a.id===+id)), 'new-account':()=>accountForm(),
+    'pay-card':()=>{ const a=state.calc.accounts.find(x=>x.id===+id); if (a) transferForm(null, {amount:a.balance, account:setting('paycheck_account')||'Chase Checking', to_account:a.name, note:a.name+' paid'}); },
+    assign:()=>{ adjustForm(null, setting('leftover_jar')||'Whatever Fund'); const f=$('#modalForm'); if (f) f.amount.value=state.calc.unassigned; },
+    'balance-help':()=>{ state.jarId=null; state.tab='settings'; render(); }, 'new-savings':()=>accountForm(null, {kind:'savings', in_pot:false}),
     transfer:()=>transferForm(), 'transfer-rule':()=>transferRuleForm(state.data.transfers.find(t=>t.id===+id)), 'new-transfer':()=>transferRuleForm(),
     'pay-settings':()=>settingsForm(), edit:()=>editItem(id), 'change-pass':()=>changePassForm(), signout:()=>sb.auth.signOut(),
     'prev-month':()=>{ state.month=shiftMonth(state.month,-1); recompute(); renderHistory(); }, 'next-month':()=>{ state.month=shiftMonth(state.month,1); recompute(); renderHistory(); },
@@ -770,6 +918,7 @@ document.addEventListener('click', e => {
 });
 $('#fab').addEventListener('click', ()=>spendForm(null, state.jarId!=null ? state.calc.jars.find(j=>j.id===state.jarId)?.name : undefined));
 $('#btnPaid').addEventListener('click', ()=>paidConfirm());
+$('#btnExtra').addEventListener('click', ()=>extraForm());
 $('#btnSettings').addEventListener('click', ()=>{ if (state.tab==='settings' && state.jarId==null) goTab('home'); else { state.jarId=null; state.tab='settings'; render(); } });
 
 initAuth();
